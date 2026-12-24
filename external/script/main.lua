@@ -1517,6 +1517,338 @@ local content = main.f_fileRead(motif.files.select)
 content = content:gsub('([^\r\n;]*)%s*;[^\r\n]*', '%1')
 content = content:gsub('\n%s*\n', '\n')
 
+-- ===== Android build additions: automatic characters, LAN discovery, LAN profiles =====
+
+-- Returns select.def text with every character found in chars/ that is not already listed.
+-- select.def itself is never modified on disk (the app overwrites it on updates).
+function main.f_autoAddChars(content)
+	-- 1) characters already listed in [Characters]
+	local listed = {}
+	local section = ''
+	for line in content:gmatch('[^\r\n]+') do
+		local l = line:match('^%s*(.-)%s*$')
+		if l ~= '' then
+			if l:sub(1, 1) == '[' then
+				section = l:lower():match('^%[%s*(.-)%s*%]') or ''
+			elseif section == 'characters' then
+				l = l:gsub('^[Ss][Ll][Oo][Tt]%s*{%s*', '')
+				l = l:gsub('%s*}%s*$', '')
+				local name = l:match('^([^,]+)')
+				if name ~= nil then
+					name = name:gsub('\\', '/')
+					name = name:lower()
+					name = name:match('^%s*(.-)%s*$')
+					name = name:gsub('^chars/', '')
+					local folder = name:match('^([^/]+)')
+					if folder ~= nil then
+						folder = folder:gsub('%.def$', '')
+						listed[folder] = true
+					end
+				end
+			end
+		end
+	end
+	-- 2) character folders that exist on disk
+	local defs = {}
+	for _, path in ipairs(getDirectoryFiles('chars')) do
+		local p = path:gsub('\\', '/')
+		local folder, file = p:match('^chars/([^/]+)/([^/]+%.[Dd][Ee][Ff])$')
+		if folder ~= nil then
+			if defs[folder] == nil then
+				defs[folder] = {}
+			end
+			table.insert(defs[folder], file)
+		end
+	end
+	local names = {}
+	for folder, _ in pairs(defs) do
+		if not listed[folder:lower()] then
+			table.insert(names, folder)
+		end
+	end
+	table.sort(names, function(a, b) return a:lower() < b:lower() end)
+	local newLines = {}
+	for _, folder in ipairs(names) do
+		local files = defs[folder]
+		table.sort(files, function(a, b) return a:lower() < b:lower() end)
+		local pick = files[1]
+		for _, f in ipairs(files) do
+			if f:lower() == folder:lower() .. '.def' then
+				pick = f
+				break
+			end
+		end
+		table.insert(newLines, folder .. '/' .. pick)
+	end
+	if #newLines == 0 then
+		return content
+	end
+	-- 3) append the new characters at the bottom of the [Characters] section
+	local out = {}
+	local inChars = false
+	local done = false
+	for line in (content .. '\n'):gmatch('([^\n]*)\n') do
+		local isHeader = line:match('^%s*%[') ~= nil
+		if inChars and isHeader and not done then
+			for _, n in ipairs(newLines) do
+				table.insert(out, n)
+			end
+			done = true
+		end
+		if isHeader then
+			inChars = line:lower():match('^%s*%[%s*characters%s*%]') ~= nil
+		end
+		table.insert(out, line)
+	end
+	if inChars and not done then
+		for _, n in ipairs(newLines) do
+			table.insert(out, n)
+		end
+		done = true
+	end
+	if not done then
+		return content
+	end
+	print('Auto-add: ' .. #newLines .. ' character(s) added from chars/')
+	return table.concat(out, '\n')
+end
+
+do
+	local ok, res = pcall(main.f_autoAddChars, content)
+	if ok and type(res) == 'string' then
+		content = res
+	else
+		print('Auto-add characters failed: ' .. tostring(res))
+	end
+end
+
+-- ---------- LAN profile (name + name color) ----------
+main.lanColors = {
+	{name = 'White', 255, 255, 255},
+	{name = 'Red', 255, 80, 80},
+	{name = 'Orange', 255, 165, 50},
+	{name = 'Yellow', 255, 235, 70},
+	{name = 'Green', 90, 230, 100},
+	{name = 'Cyan', 80, 225, 255},
+	{name = 'Blue', 100, 140, 255},
+	{name = 'Pink', 255, 120, 200},
+}
+main.lanProfile = {name = 'Player', color = 1}
+main.lanRole = nil -- 'host' or 'guest' once a LAN game was started from the menu
+
+-- Adjust these if the names do not sit well with the screenpack in use.
+main.lanBannerSeconds = 5
+main.lanBannerX = 10 -- distance from the screen edge (320x240 coordinates)
+main.lanBannerY = 40 -- just under the lifebars
+main.lanBannerScale = 0.6
+main.lanBannerFontHeight = 16
+main.lanBannerHostIsLeft = true -- the host plays on the left (P1) side
+
+function main.f_lanCleanName(s)
+	s = tostring(s or '')
+	s = s:gsub('[^%w _%.%-]', '')
+	s = s:match('^%s*(.-)%s*$')
+	s = s:sub(1, 12)
+	s = s:match('^%s*(.-)%s*$')
+	return s
+end
+
+function main.f_lanLoadProfile()
+	for _, path in ipairs({'save/lanprofile.txt', 'lanprofile.txt'}) do
+		local str = main.f_fileRead(path, 'r', true)
+		if str ~= nil then
+			local name, color = str:match('^([^\r\n]*)[\r\n]+(%d+)')
+			name = main.f_lanCleanName(name)
+			if name ~= '' then
+				main.lanProfile.name = name
+			end
+			color = tonumber(color)
+			if color ~= nil and main.lanColors[color] ~= nil then
+				main.lanProfile.color = color
+			end
+			return
+		end
+	end
+end
+
+function main.f_lanSaveProfile()
+	local str = main.lanProfile.name .. '\n' .. main.lanProfile.color .. '\n'
+	for _, path in ipairs({'save/lanprofile.txt', 'lanprofile.txt'}) do
+		local file = io.open(path, 'w+')
+		if file ~= nil then
+			file:write(str)
+			file:close()
+			return
+		end
+	end
+end
+
+pcall(main.f_lanLoadProfile)
+
+function main.f_lanUpdateProfileItems(items)
+	for _, it in ipairs(items) do
+		if it.itemname == 'lan_name' then
+			it.displayname = 'Name: ' .. main.lanProfile.name
+		elseif it.itemname == 'lan_color' then
+			it.displayname = 'Name color: ' .. main.lanColors[main.lanProfile.color].name
+		end
+	end
+end
+
+-- Called when the player activates the "Name" or "Name color" entry of the join list.
+function main.f_lanProfileAction(f, t, item)
+	sndPlay(motif.Snd, motif[main.group].cursor.move.snd[1], motif[main.group].cursor.move.snd[2])
+	if f == 'lan_name' then
+		local name = main.f_drawInput(motif[main.group].textinput.text.name, main.lanProfile.name)
+		name = main.f_lanCleanName(name)
+		main.f_inputSound(name ~= '')
+		if name ~= '' then
+			main.lanProfile.name = name
+			pcall(main.f_lanSaveProfile)
+		end
+	else
+		main.lanProfile.color = main.lanProfile.color % #main.lanColors + 1
+		pcall(main.f_lanSaveProfile)
+	end
+	main.f_lanUpdateProfileItems(t)
+end
+
+-- ---------- LAN hosting / joining ----------
+function main.f_lanBeforeHost()
+	main.lanRole = 'host'
+	if lanAnnounce ~= nil then
+		lanAnnounce(main.lanProfile.name, main.lanProfile.color)
+	end
+end
+
+function main.f_lanBeforeJoin(address)
+	main.lanRole = 'guest'
+	if lanExchange ~= nil then
+		lanExchange(address, main.lanProfile.name, main.lanProfile.color)
+	end
+end
+
+-- Refreshes the join list: profile entries on top, then hosts found on the local network.
+function main.f_lanRefresh(sub)
+	if lanScan == nil or type(sub) ~= 'table' or type(sub.items) ~= 'table' then
+		return
+	end
+	local template = nil
+	for i = #sub.items, 1, -1 do
+		local it = sub.items[i]
+		if it.itemname == 'back' then
+			template = it
+		end
+		if type(it.itemname) == 'string' then
+			if it.itemname:match('^ip_LAN_') then
+				modifyGameOption('Netplay.IP.' .. it.itemname:gsub('^ip_', ''), nil)
+				table.remove(sub.items, i)
+			elseif it.itemname == 'lan_name' or it.itemname == 'lan_color' then
+				table.remove(sub.items, i)
+			end
+		end
+	end
+	if template == nil or template.paramname == nil then
+		return
+	end
+	for _, h in ipairs(lanScan(1200)) do
+		local name = 'LAN_' .. h.ip:gsub('%.', '_')
+		local itemname = 'ip_' .. name
+		modifyGameOption('Netplay.IP.' .. name, h.ip)
+		table.insert(sub.items, 1, {
+			itemname = itemname,
+			displayname = tostring(h.name) .. ' - ' .. h.ip,
+			paramname = template.paramname:gsub('back$', itemname),
+		})
+	end
+	table.insert(sub.items, 1, {
+		itemname = 'lan_color',
+		displayname = '',
+		paramname = template.paramname:gsub('back$', 'lan_color'),
+	})
+	table.insert(sub.items, 1, {
+		itemname = 'lan_name',
+		displayname = '',
+		paramname = template.paramname:gsub('back$', 'lan_name'),
+	})
+	main.f_lanUpdateProfileItems(sub.items)
+end
+
+-- ---------- Names near the lifebars at the start of a LAN versus match ----------
+function main.f_lanBannerBuild()
+	main.lanBannerTexts = nil
+	if main.lanBannerFont == nil then
+		for _, path in ipairs({'font/Open_Sans/OpenSans-Bold.ttf', 'Open_Sans/OpenSans-Bold.ttf'}) do
+			local ok, fnt = pcall(fontNew, path, main.lanBannerFontHeight)
+			if ok and fnt ~= nil then
+				main.lanBannerFont = fnt
+				break
+			end
+		end
+	end
+	if main.lanBannerFont == nil then
+		return
+	end
+	local me = {name = main.lanProfile.name, color = main.lanProfile.color}
+	local peer = lanPeerInfo()
+	local left, right
+	if (main.lanRole == 'host') == main.lanBannerHostIsLeft then
+		left, right = me, peer
+	else
+		left, right = peer, me
+	end
+	local texts = {}
+	local function add(p, align, x)
+		if p == nil then
+			return
+		end
+		local img = textImgNew()
+		textImgSetFont(img, main.lanBannerFont)
+		textImgSetLocalcoord(img, 320, 240)
+		textImgSetScale(img, main.lanBannerScale, main.lanBannerScale)
+		textImgSetAlign(img, align)
+		textImgSetPos(img, x, main.lanBannerY)
+		textImgSetText(img, tostring(p.name))
+		local c = main.lanColors[p.color] or main.lanColors[1]
+		table.insert(texts, {img = img, r = c[1], g = c[2], b = c[3]})
+	end
+	add(left, 1, main.lanBannerX)
+	add(right, -1, 320 - main.lanBannerX)
+	main.lanBannerTexts = texts
+end
+
+hook.add('launchFight', 'lanProfileBannerReset', function()
+	main.lanBannerFrames = nil
+	main.lanBannerTexts = nil
+end)
+
+hook.add('loop', 'lanProfileBanner', function()
+	pcall(function()
+		if main.lanRole == nil or lanPeerInfo == nil or gameMode() ~= 'netplayversus' then
+			return
+		end
+		if main.lanBannerFrames == nil then
+			main.lanBannerFrames = 0
+			main.f_lanBannerBuild()
+		end
+		local total = main.lanBannerSeconds * 60
+		main.lanBannerFrames = main.lanBannerFrames + 1
+		if main.lanBannerTexts == nil or main.lanBannerFrames > total then
+			return
+		end
+		local alpha = 255
+		local left = total - main.lanBannerFrames
+		if left < 60 then
+			alpha = math.floor(255 * left / 60)
+		end
+		for _, b in ipairs(main.lanBannerTexts) do
+			textImgSetColor(b.img, b.r, b.g, b.b, alpha)
+			textImgDraw(b.img, 100)
+		end
+	end)
+end)
+-- ===== end of Android build additions =====
+
 lanChars = false
 lanStages = false
 lanOptions = false
@@ -2326,6 +2658,7 @@ main.t_itemname = {
 		local doneSnd = motif[main.group].cursor.done.snd.serverconnect or motif[main.group].cursor.done.snd.default
 		sndPlay(motif.Snd, doneSnd[1], doneSnd[2])
 		hook.run("main.t_itemname", t, item)
+		pcall(main.f_lanBeforeJoin, gameOption('Netplay.IP.' .. t[item].itemname:gsub('^ip_', '')))
 		if main.f_connect(gameOption('Netplay.IP.' .. t[item].itemname:gsub('^ip_', '')), t[item].displayname) then
 			if synchronize() then
 				enterSyncedNetplayMenu()
@@ -2342,7 +2675,10 @@ main.t_itemname = {
 		local doneSnd = motif[main.group].cursor.done.snd.serverhost or motif[main.group].cursor.done.snd.default
 		sndPlay(motif.Snd, doneSnd[1], doneSnd[2])
 		hook.run("main.t_itemname", t, item)
-		if main.f_connect("", gameOption('Netplay.ListenPort')) then
+		pcall(main.f_lanBeforeHost)
+		local lanHosted = main.f_connect("", gameOption('Netplay.ListenPort'))
+		if lanStopAnnounce ~= nil then pcall(lanStopAnnounce) end
+		if lanHosted then
 			if synchronize() then
 				enterSyncedNetplayMenu()
 			end
@@ -2900,6 +3236,9 @@ function main.f_createMenu(tbl, bool_bgreset, bool_main, bool_f1, bool_del)
 				elseif getAction(-1, motif[main.group].menu.done.action) then
 					demoFrameCounter = 0
 					local f = t[item].itemname
+					if f == 'serverjoin' and tbl.submenu ~= nil and tbl.submenu[f] ~= nil then
+						pcall(main.f_lanRefresh, tbl.submenu[f])
+					end
 					if f == 'back' then
 						sndPlay(motif.Snd, motif[main.group].cancel.snd[1], motif[main.group].cancel.snd[2])
 						break
@@ -2912,6 +3251,9 @@ function main.f_createMenu(tbl, bool_bgreset, bool_main, bool_f1, bool_del)
 							f = 'bonus'
 						elseif f:match('^ip_') then
 							f = 'serverconnect'
+						elseif f == 'lan_name' or f == 'lan_color' then
+							main.f_lanProfileAction(f, t, item)
+							f = ''
 						elseif tbl.submenu[f].loop ~= nil and #tbl.submenu[f].items > 0 then
 							-- Check if the target submenu would immediately auto-run a single actionable item.
 							-- If so, treat that as if it was selected directly here, so fadeout uses the current menu.
