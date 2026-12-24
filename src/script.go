@@ -3396,6 +3396,50 @@ func systemScriptInit(l *lua.LState) {
 		l.Push(dir)
 		return 1
 	})
+	luaRegister(l, "lanAnnounce", func(l *lua.LState) int {
+		lanAnnounceStart(lanProfile{Name: strArg(l, 1), Color: int(numArg(l, 2))})
+		return 0
+	})
+	luaRegister(l, "lanStopAnnounce", func(*lua.LState) int {
+		lanAnnounceStop()
+		return 0
+	})
+	luaRegister(l, "lanScan", func(l *lua.LState) int {
+		ms := int(numArg(l, 1))
+		if ms < 100 {
+			ms = 100
+		}
+		if ms > 5000 {
+			ms = 5000
+		}
+		tbl := l.NewTable()
+		for _, h := range lanScanHosts(ms) {
+			entry := l.NewTable()
+			entry.RawSetString("ip", lua.LString(h.IP))
+			entry.RawSetString("name", lua.LString(h.Name))
+			entry.RawSetString("color", lua.LNumber(h.Color))
+			tbl.Append(entry)
+		}
+		l.Push(tbl)
+		return 1
+	})
+	luaRegister(l, "lanExchange", func(l *lua.LState) int {
+		ok := lanExchange(strArg(l, 1), lanProfile{Name: strArg(l, 2), Color: int(numArg(l, 3))}, 800)
+		l.Push(lua.LBool(ok))
+		return 1
+	})
+	luaRegister(l, "lanPeerInfo", func(l *lua.LState) int {
+		p, ok := lanPeerInfo()
+		if !ok {
+			l.Push(lua.LNil)
+			return 1
+		}
+		entry := l.NewTable()
+		entry.RawSetString("name", lua.LString(p.Name))
+		entry.RawSetString("color", lua.LNumber(p.Color))
+		l.Push(entry)
+		return 1
+	})
 	luaRegister(l, "getFrameCount", func(l *lua.LState) int {
 		l.Push(lua.LNumber(sys.frameCounter))
 		return 1
